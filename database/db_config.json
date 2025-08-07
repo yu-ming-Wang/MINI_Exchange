@@ -1,0 +1,7 @@
+{
+    "host": "127.0.0.1",
+    "dbname": "exchange",
+    "user": "jonathan",
+    "password": "Jo85098191",
+    "port": 5432
+}

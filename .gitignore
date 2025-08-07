@@ -1,0 +1,4 @@
+frontend/tailwindcss
+__pycache__/
+*.log
+*.csv

@@ -1,0 +1,54 @@
+@import "tailwindcss";
+
+/* ✅ 暗黑背景 */
+body {
+  background: #0b0b0d;
+  overflow: hidden;
+  color: white;
+}
+
+/* ✅ 第一層波浪（白色、淡透明、慢速） */
+.wave-bg-1 {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 300%;
+  height: 100%;
+  background: repeating-linear-gradient(
+    -45deg,
+    rgba(255, 255, 255, 0.12),
+    rgba(255, 255, 255, 0.12) 14px,
+    transparent 14px,
+    transparent 28px
+  );
+  animation: waveMove1 14s linear infinite;
+  z-index: -20;
+}
+
+/* ✅ 第二層波浪（白色、淡透明、快速） */
+.wave-bg-2 {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 300%;
+  height: 100%;
+  background: repeating-linear-gradient(
+    -45deg,
+    rgba(255, 255, 255, 0.06),
+    rgba(255, 255, 255, 0.06) 10px,
+    transparent 10px,
+    transparent 20px
+  );
+  animation: waveMove2 8s linear infinite;
+  z-index: -10;
+}
+
+@keyframes waveMove1 {
+  0% { transform: translateX(0); }
+  100% { transform: translateX(-20%); }
+}
+
+@keyframes waveMove2 {
+  0% { transform: translateX(0); }
+  100% { transform: translateX(-40%); }
+}
