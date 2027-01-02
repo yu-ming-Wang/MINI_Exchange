@@ -1,10 +1,11 @@
 #pragma once
 #include <string>
+#include "types.hpp"
 
 struct Trade {
-    long long buy_order_id;
-    long long sell_order_id;
+    OrderId buy_order_id;
+    OrderId sell_order_id;
     std::string symbol;
-    double price;
-    int quantity;
+    Price price;
+    Quantity quantity;
 };

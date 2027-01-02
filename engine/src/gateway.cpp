@@ -1,35 +1,44 @@
 #include "gateway.hpp"
-#include "lockfree_ringbuffer.hpp"
+#include "order_queue.hpp"
+#include "order_protocol.hpp"
 #include <iostream>
 #include <sstream>
+#include <chrono>
 #include <vector>
+#include "log.hpp"
 
-extern LockFreeRingBuffer<Order, 65536> order_queue;
+extern OrderQueue order_queue;
 
 Gateway::Gateway(const std::string& bind_addr, EngineManager* em, int num_workers)
-    : ctx(1), frontend(ctx, ZMQ_ROUTER), engine_mgr(em), running(false), worker_count(num_workers)
+    : ctx(8), frontend(ctx, ZMQ_ROUTER), engine_mgr(em), running(false), worker_count(num_workers)
 {
     // ✅ ROUTER frontend binds TCP for external clients
     frontend.bind(bind_addr);
 }
 
 Order Gateway::parse_order(const std::string& data) {
-    std::stringstream ss(data);
-    std::string token;
-    std::vector<std::string> fields;
-    while (std::getline(ss, token, '|')) fields.push_back(token);
-    if (fields.size() < 7) throw std::runtime_error("Invalid order format");
-
-    return Order(std::stoll(fields[1]), fields[2], std::stoi(fields[3]) != 0,
-                 std::stod(fields[4]), std::stoi(fields[5]),
-                 (fields[6] == "LIMIT") ? OrderType::LIMIT : OrderType::MARKET);
+    return parse_order_message(data);
 }
 
 void Gateway::start() {
     running = true;
+    frontend.set(zmq::sockopt::linger, 0); // 0 = close socket immediately
 
-    // ✅ Backend DEALER endpoint for workers (internal transport)
-    std::thread(&Gateway::frontend_loop, this).detach();
+    //NEW ADD
+    backend = std::make_unique<zmq::socket_t>(ctx, ZMQ_DEALER);
+    backend->set(zmq::sockopt::linger, 0);
+    backend->bind("inproc://yuming_slaves");
+
+    proxy_thread = std::thread([this]{
+        try {
+            zmq::proxy(frontend, *backend);
+        } catch (const zmq::error_t& e) {
+            // 關閉流程時常見: ETERM / ENOTSOCK；此時忽略即可
+            std::cerr << "[Proxy] exit: " << e.what() << "\n";
+        } catch (...) {
+            std::cerr << "[Proxy] unknown exception on exit\n";
+        }
+    });
 
     // ✅ Launch worker threads
     for (int i = 0; i < worker_count; i++) {
@@ -39,106 +48,78 @@ void Gateway::start() {
 
 void Gateway::stop() {
     running = false;
-    frontend.close();      // ✅ 主動關閉 ROUTER socket
-    ctx.close();           // ✅ 關閉 ZMQ context，釋放 inproc 地址
-    for (auto& w : workers) {
-        if (w.joinable()) w.join();
-    }
+    // Shutdown is context-thread-safe. Do not close sockets while proxy uses them.
+    try { ctx.shutdown(); } catch (...) {}
+
+    // 現在 join 不會卡
+    for (auto& w : workers) if (w.joinable()) w.join();
+    if (proxy_thread.joinable()) proxy_thread.join();
+    if (backend) { try { backend->close(); } catch (...) {} }
+    try { frontend.close(); } catch (...) {}
+    try { ctx.close(); } catch (...) {}
 }
 
-// ✅ ROUTER Frontend Thread: binds tcp:// and connects to backend DEALER
-void Gateway::frontend_loop() {
-    zmq::socket_t backend(ctx, ZMQ_DEALER);
-    backend.bind("inproc://yuming_slaves");   // ✅ Workers will connect here
 
-    // ✅ ZeroMQ Proxy: handles Client <-> Worker routing automatically
-    zmq::proxy(frontend, backend);
-}
-
-void Gateway::worker_loop() {
+void Gateway::worker_loop() try {
     zmq::socket_t worker(ctx, ZMQ_DEALER);
+    worker.set(zmq::sockopt::linger, 0);
+    worker.set(zmq::sockopt::rcvtimeo, 100);
     worker.connect("inproc://yuming_slaves");
 
     while (running) {
         try {
             zmq::message_t identity;
-            zmq::message_t payload;
-
-            // ✅ 接收第一個 frame (identity)
             if (!worker.recv(identity, zmq::recv_flags::none)) continue;
-
-            // ✅ 嘗試接收第二個 frame (payload)
-            auto res = worker.recv(payload, zmq::recv_flags::dontwait);
-            bool has_payload = res.has_value();
-
-            if (!has_payload) {
-                payload.copy(identity);   // payload = identity
-                identity.rebuild();       // 清空 identity
+            std::vector<std::string> frames;
+            while (worker.get(zmq::sockopt::rcvmore)) {
+                zmq::message_t frame;
+                if (!worker.recv(frame, zmq::recv_flags::none))
+                    throw std::runtime_error("Incomplete multipart message");
+                frames.emplace_back(static_cast<char*>(frame.data()), frame.size());
             }
-
-            std::string data(static_cast<char*>(payload.data()), payload.size());
-            std::cerr << "[Worker] Raw data received: [" << data << "]\n";
-
-            // ✅ 確認協議是否 ORDER|
-            if (data.rfind("ORDER|", 0) != 0) {
-                std::cerr << "[Worker] Ignored non-order payload\n";
+            const bool req = !frames.empty() && frames.front().empty();
+            auto reply = [&](const std::string& message) {
+                worker.send(identity, zmq::send_flags::sndmore);
+                if (req) worker.send(zmq::buffer("", 0), zmq::send_flags::sndmore);
+                worker.send(zmq::buffer(message), zmq::send_flags::none);
+            };
+            if (!((frames.size() == 1 && !req) || (frames.size() == 2 && req))) {
+                reply(R"({"status":"error","message":"bad_envelope"})");
                 continue;
             }
 
-            // ✅ 解析訂單
             Order order;
             try {
-                order = parse_order(data);
-
-                // ✅ 推入訂單隊列
-                while (!order_queue.push(order)) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(10));
+                order = parse_order(frames.back());
+                order.ingress_ns = static_cast<TimestampNs>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+                while (!engine_mgr->enqueue_order(order, order_queue)) {
+                    if (!running || order_queue.closed()) throw std::runtime_error("Gateway stopping");
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
                 }
-            } catch (const std::exception& e) {
-                std::cerr << "[Worker] parse failed: " << e.what() << " | raw=" << data << "\n";
-
-                // 🔴 回錯誤 JSON 給 FastAPI
-                if (identity.size() > 0) worker.send(identity, zmq::send_flags::sndmore);
-                std::ostringstream err;
-                err << "{\"status\":\"error\",\"message\":\"" << e.what() << "\"}";
-                worker.send(zmq::buffer(err.str()), zmq::send_flags::none);
+            } catch (const std::exception& error) {
+                std::cerr << "[Worker] Order rejected: " << error.what() << '\n';
+                reply(R"({"status":"error","message":"bad_order"})");
                 continue;
             }
 
-            // ✅ 取 OrderBook Snapshot（防止例外）
-            double best_bid = 0, best_ask = 0;
-            std::string orderbook_json = "[]";
-            try {
-                std::tie(best_bid, best_ask) = engine_mgr->get_best_bid_ask(order.symbol);
-                orderbook_json = engine_mgr->get_orderbook_json(order.symbol, 5);
-            } catch (...) {
-                std::cerr << "[Worker] Failed to fetch orderbook snapshot\n";
-            }
-
-            // ✅ 構造 ACK JSON
-            std::ostringstream oss;
-            oss << "{"
-                << "\"status\":\"accepted\","
-                << "\"order_id\":" << order.order_id << ","
-                << "\"symbol\":\"" << order.symbol << "\","
-                << "\"best_bid\":" << best_bid << ","
-                << "\"best_ask\":" << best_ask << ","
-                << "\"orderbook\":" << orderbook_json
-                << "}";
-
-            // ✅ 立即回覆 FastAPI，不等撮合
-            if (identity.size() > 0) worker.send(identity, zmq::send_flags::sndmore);
-            worker.send(zmq::buffer(oss.str()), zmq::send_flags::none);
-
-            std::cerr << "[Worker] ACK sent to FastAPI: " << oss.str() << "\n";
-        }
-        catch (const std::exception& e) {
-            std::cerr << "[Worker] Fatal exception: " << e.what() << "\n";
-        }
-        catch (...) {
-            std::cerr << "[Worker] Unknown fatal exception!\n";
+            // One lock for both best prices and depth. This snapshot may precede
+            // processing of the queued order; queued is not a fill confirmation.
+            auto snapshot = engine_mgr->get_snapshot(order.symbol, 5);
+            std::ostringstream out;
+            out << "{\"status\":\"queued\",\"order_id\":" << order.order_id
+                << ",\"symbol\":\"" << order.symbol << "\",\"best_bid\":"
+                << (snapshot.best.first ? snapshot.best.first->to_string() : "null")
+                << ",\"best_ask\":"
+                << (snapshot.best.second ? snapshot.best.second->to_string() : "null")
+                << ",\"orderbook\":" << snapshot.json << '}';
+            reply(out.str());
+        } catch (const zmq::error_t& error) {
+            if (!running) break;
+            std::cerr << "[Worker] ZMQ error: " << error.what() << '\n';
         }
     }
+} catch (const zmq::error_t& error) {
+    // Shutdown may precede connection of a newly launched worker.
+    if (running) std::cerr << "[Worker] startup error: " << error.what() << '\n';
 }
-
-

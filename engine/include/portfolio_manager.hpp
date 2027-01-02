@@ -7,7 +7,7 @@
 
 class PortfolioManager {
 public:
-    void record_trade(long long order_id, double pnl);
+    void record_trade(OrderId order_id, double pnl);
     // ✅ 新增：支援直接傳入 Trade
     void record_trade(const Trade& tr);
 
@@ -17,6 +17,6 @@ public:
 
 
 private:
-    std::unordered_map<long long, double> pnl_map;
+    std::unordered_map<OrderId, double> pnl_map;
     mutable std::mutex mtx;
 };

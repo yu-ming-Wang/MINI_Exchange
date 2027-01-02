@@ -15,7 +15,7 @@ LIBS = -lzmq -lrdkafka   # ✅ 如果 KafkaBroadcaster 有用到 librdkafka
 all: $(TARGET)
 
 # compile rule
-$(TARGET): $(SRC)
+$(TARGET): $(SRC) $(wildcard include/*.hpp)
 	$(CXX) $(CXXFLAGS) $(SRC) $(INCLUDE) $(LIBS) -o $(TARGET)
 
 # 執行規則：確保 results 目錄存在並執行

@@ -2,3 +2,4 @@ frontend/tailwindcss
 __pycache__/
 *.log
 *.csv
+!engine/tests/fixtures/*.csv
